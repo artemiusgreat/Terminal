@@ -43,6 +43,30 @@ namespace Runner
     /// </summary>
     public bool EntriesBlocked { get; set; }
 
+    /// <summary>
+    /// Host-forced flatten in flight: set by the pipeline when it issues a
+    /// forced flatten, cleared on the next tick. While true, ClosePosition
+    /// is a no-op — the position is already being closed, and a second
+    /// close order sent on the same tick would be treated by the grain as
+    /// a new reverse position once the first close fills (a close order
+    /// with no open position opens a position). The pipeline sets this
+    /// after its own ClosePosition call, so the forced flatten itself is
+    /// not suppressed; it is cleared at the start of the next OnTick, by
+    /// which time the flatten has filled.
+    /// </summary>
+    public bool FlattenPending { get; set; }
+
+    /// <summary>
+    /// An order was sent since the host last refreshed its open-position
+    /// snapshot. Set by OpenPosition/ClosePosition whenever an order is
+    /// actually sent; the host clears it when it refreshes the snapshot
+    /// (the fill lands on the next tick, so the snapshot is at most one
+    /// tick stale after any open/add/close). Used by the Table B v2
+    /// per-position stop so it can evaluate the position every tick
+    /// without a grain call per tick.
+    /// </summary>
+    public bool PositionDirty { get; set; }
+
     /// <summary>Requests pipeline shutdown (idempotent). Set by the pipeline in Setup().</summary>
     public Func<Task> RequestShutdownAsync { get; set; } = () => Task.CompletedTask;
 
@@ -107,14 +131,19 @@ namespace Runner
       }
 
       await Adapter.SendOrder(order);
+      PositionDirty = true;
       return true;
     }
 
-    /// <summary>Closes all open positions at market.</summary>
+    /// <summary>Closes all open positions at market. No-op while a host-forced
+    /// flatten is in flight (see FlattenPending).</summary>
     public virtual async Task ClosePosition()
     {
+      if (FlattenPending) return;
+
       var positions = await Adapter.GetPositions(new() { Source = true });
 
+      var sent = false;
       foreach (var position in positions.Data)
       {
         var order = new Order
@@ -129,7 +158,9 @@ namespace Runner
         };
 
         await Adapter.SendOrder(order);
+        sent = true;
       }
+      if (sent) PositionDirty = true;
     }
   }
 }
